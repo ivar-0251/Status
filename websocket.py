@@ -6,6 +6,8 @@ import platform
 import shutil
 import socket
 import subprocess
+import threading
+import time
 
 import psutil
 from dotenv import load_dotenv
@@ -13,12 +15,125 @@ from websockets.legacy.server import serve
 
 load_dotenv()
 
+WINDOWS_UPDATE_CACHE_SECONDS = 15 * 60
+_windows_update_lock = threading.Lock()
+_windows_update_cache: dict[str, object] = {
+    "available": None,
+    "reboot_required": None,
+    "count": None,
+    "error": None,
+    "checking": False,
+    "checked_at": 0.0,
+}
+
+
+def _query_windows_updates() -> dict[str, object]:
+    powershell = shutil.which("powershell.exe")
+    if not powershell:
+        raise RuntimeError("PowerShell is niet gevonden.")
+
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$session = New-Object -ComObject Microsoft.Update.Session; "
+        "$searcher = $session.CreateUpdateSearcher(); "
+        "$result = $searcher.Search('IsInstalled=0 and IsHidden=0'); "
+        "$count = $result.Updates.Count; "
+        "$systemInfo = New-Object -ComObject Microsoft.Update.SystemInfo; "
+        "$rebootRequired = $systemInfo.RebootRequired; "
+        "@{available=($count -gt 0); reboot_required=$rebootRequired; count=$count} "
+        "| ConvertTo-Json -Compress"
+    )
+    result = subprocess.run(
+        [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip()
+        raise RuntimeError(message or f"PowerShell eindigde met foutcode {result.returncode}.")
+
+    update_status = json.loads(result.stdout)
+    if (
+        not isinstance(update_status, dict)
+        or not isinstance(update_status.get("available"), bool)
+        or not isinstance(update_status.get("reboot_required"), bool)
+        or not isinstance(update_status.get("count"), int)
+        or isinstance(update_status.get("count"), bool)
+    ):
+        raise ValueError("PowerShell gaf een ongeldige Windows Update-status terug.")
+    return update_status
+
+
+def _refresh_windows_update_cache() -> None:
+    try:
+        update_status = _query_windows_updates()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        update_status = {
+            "available": None,
+            "reboot_required": None,
+            "count": None,
+            "error": str(exc),
+        }
+    with _windows_update_lock:
+        _windows_update_cache.update(update_status)
+        _windows_update_cache["checking"] = False
+        _windows_update_cache["checked_at"] = time.monotonic()
+
+
+def windows_update_status() -> dict[str, object]:
+    """Geef de gecachte Windows Update-status terug en ververs die zo nodig."""
+    if platform.system() != "Windows":
+        return {
+            "available": False,
+            "reboot_required": False,
+            "count": 0,
+            "error": None,
+            "checking": False,
+        }
+
+    with _windows_update_lock:
+        if (
+            not _windows_update_cache["checking"]
+            and (
+                not _windows_update_cache["checked_at"]
+                or time.monotonic() - float(_windows_update_cache["checked_at"])
+                >= WINDOWS_UPDATE_CACHE_SECONDS
+            )
+        ):
+            _windows_update_cache["checking"] = True
+            try:
+                threading.Thread(
+                    target=_refresh_windows_update_cache,
+                    daemon=True,
+                ).start()
+            except RuntimeError as exc:
+                _windows_update_cache.update(
+                    available=None,
+                    count=None,
+                    error=str(exc),
+                    checking=False,
+                    checked_at=time.monotonic(),
+                )
+        return {
+            key: _windows_update_cache[key]
+            for key in (
+                "available",
+                "reboot_required",
+                "count",
+                "error",
+                "checking",
+            )
+        }
+
 
 def systeemstatus() -> dict[str, object]:
     """Maak een compact, JSON-serialiseerbaar statusbericht."""
     disk_path = os.path.abspath(os.sep)
     memory = psutil.virtual_memory()
     disk = psutil.disk_usage(disk_path)
+    update_status = windows_update_status()
     return {
         "name": socket.gethostname(),
         "mac": lokaal_mac_adres(),
@@ -32,6 +147,16 @@ def systeemstatus() -> dict[str, object]:
         "disk_total_bytes": disk.total,
         "cpu_count": psutil.cpu_count(),
         "boot_time": psutil.boot_time(),
+        "windows_update": (
+            update_status["available"] is True
+            or update_status["reboot_required"] is True
+        ),
+        "windows_update_count": update_status["count"],
+        "windows_update_reboot_required": (
+            update_status["reboot_required"] is True
+        ),
+        "windows_update_error": update_status["error"],
+        "windows_update_checking": update_status["checking"],
     }
 
 
